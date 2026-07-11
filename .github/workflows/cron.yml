@@ -1,0 +1,40 @@
+name: Executar Bot de Pesquisa de Pets
+
+on:
+  schedule:
+    # IMPORTANTE: O GitHub usa o horário UTC (0). 
+    # 11:00 UTC equivale exatamente às 08:00 da manhã no horário de Brasília (UTC-3).
+    # O robô vai rodar toda segunda-feira (1) às 08:00 AM de Brasília.
+    - cron: '0 11 * * 1'
+  
+  # Esta linha permite que você também ative o robô manualmente clicando em um botão no site do GitHub
+  workflow_dispatch:
+
+jobs:
+  rodar-pesquisa:
+    runs-on: ubuntu-latest
+
+    steps:
+    # 1. Copia o seu código do repositório para o servidor virtual
+    - name: Baixar código do repositório
+      uses: actions/checkout@v4
+
+    # 2. Configura a versão correta do Python no servidor virtual
+    - name: Configurar o Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+
+    # 3. Instala as mesmas bibliotecas que você instalou na sua máquina
+    - name: Instalar dependências
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests google-genai
+
+    # 4. Executa o seu script injetando as chaves trancadas no cofre do GitHub
+    - name: Executar o Script Python
+      env:
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      run: python researcher_pets.py

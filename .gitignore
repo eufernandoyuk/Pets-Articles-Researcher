@@ -1,0 +1,4 @@
+#impedir que o arquivo .env seja enviado para o repositório
+.env
+artigos_vistos.txt
+__pycache__/
