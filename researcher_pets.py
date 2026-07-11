@@ -1,4 +1,5 @@
 import os #permite que o código acesse variáveis de ambiente
+import re #permite extrair o tempo de espera sugerido (retryDelay) da mensagem de erro 429
 import requests #permite que o código faça requisições HTTP
 import time #permite que o código faça pausas temporárias entre as requisições
 import json #permite que o código manipule dados em formato JavaScript Object Notation (JSON)
@@ -22,8 +23,6 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID_RAW = os.environ.get("TELEGRAM_CHAT_ID")
 
 # --- Validação das variáveis de ambiente obrigatórias ---
-# Evita que o script quebre mais adiante com um erro confuso caso
-# alguma chave esteja faltando no .env
 faltando = []
 if not GEMINI_API_KEY:
     faltando.append("GEMINI_API_KEY")
@@ -40,7 +39,6 @@ if faltando:
 # Como o chat ID no código precisa ser um número inteiro, convertemos aqui:
 TELEGRAM_CHAT_ID = int(TELEGRAM_CHAT_ID_RAW)
 
-# Confirmação (sem expor os valores reais das chaves/IDs em log)
 print("--- VERIFICAÇÃO DE VARIÁVEIS DE AMBIENTE ---")
 print("Chave Gemini encontrada:", bool(GEMINI_API_KEY))
 print("Token Telegram encontrado:", bool(TELEGRAM_TOKEN))
@@ -48,9 +46,8 @@ print("Chat ID encontrado:", bool(TELEGRAM_CHAT_ID_RAW))
 print("---------------------------------------------")
 
 ARQUIVO_HISTORICO = "artigos_vistos.txt"
-
-# Número máximo de artigos de qualidade que queremos coletar por execução
-MAX_ARTIGOS_POR_EXECUCAO = 1
+MAX_ARTIGOS_POR_EXECUCAO = 5
+GEMINI_MAX_TENTATIVAS = 3
 
 # ==========================================
 # 2. FUNÇÕES AUXILIARES
@@ -77,21 +74,18 @@ def buscar_artigos_cientificos():
     print("🤖 Buscando artigos científicos na Nature e Frontiers via Crossref...")
 
     url = "https://api.crossref.org/works"
-
-    # Termos de busca focados em comportamento de cães e gatos
     query_termos = "(dog OR cat OR canine OR feline) AND (behavior OR welfare OR ethology)"
 
     params = {
         "query": query_termos,
-        # Filtros: Apenas artigos com resumo (abstract) e publicados em revistas científicas
         "filter": "type:journal-article,has-abstract:true",
-        "rows": 15, # Buscamos 15 para ter uma margem boa de filtragem
+        "rows": 15,
         "sort": "published",
         "order": "desc"
     }
 
     headers = {
-        "User-Agent": "BotPesquisadorPets/1.0 (mailto:seu_email@provedor.com)" # Lembre de ajustar seu e-mail aqui
+        "User-Agent": "BotPesquisadorPets/1.0 (mailto:seu_email@provedor.com)"
     }
 
     try:
@@ -102,7 +96,6 @@ def buscar_artigos_cientificos():
             itens = dados.get("message", {}).get("items", [])
             artigos = []
 
-            # Palavras-chave que indicam revistas de alto impacto do seu nicho
             fontes_aceitas = ["frontiers", "nature", "springer", "elsevier", "veterinary", "animal", "wiley", "plos"]
 
             for item in itens:
@@ -112,16 +105,12 @@ def buscar_artigos_cientificos():
                 url_artigo = item.get("URL", "Sem link disponível")
                 id_artigo = item.get("DOI", url_artigo)
 
-                # Identifica onde o artigo foi publicado
                 container_title = "".join(item.get("container-title", [])).lower()
                 publisher = item.get("publisher", "").lower()
 
-                # Checa se o artigo pertence a uma das grandes editoras ou revistas do nicho
                 valido = any(termo in container_title or termo in publisher for termo in fontes_aceitas)
 
-                # Se for válido e tiver resumo, nós adicionamos à lista
                 if valido and abstract:
-                    # Limpeza rápida de tags XML que a Crossref costuma colocar no meio do texto
                     abstract = abstract.replace("<jats:p>", "").replace("</jats:p>", "")
                     abstract = abstract.replace("<jats:title>", "").replace("</jats:title>", "")
                     abstract = abstract.replace("<jats:sec>", "").replace("</jats:sec>", "")
@@ -133,7 +122,6 @@ def buscar_artigos_cientificos():
                         "url": url_artigo
                     })
 
-                    # Se já encontramos artigos suficientes de qualidade, podemos parar a busca
                     if len(artigos) >= MAX_ARTIGOS_POR_EXECUCAO:
                         break
 
@@ -145,10 +133,15 @@ def buscar_artigos_cientificos():
         print(f"❌ Falha de conexão ao buscar artigos na Crossref: {e}")
         return []
 
+def _extrair_retry_delay(erro_texto, padrao_segundos=30):
+    """Extrai o tempo de espera sugerido pelo Google na mensagem de erro 429."""
+    match = re.search(r"retryDelay['\"]?\s*:\s*['\"]?(\d+)", erro_texto)
+    if match:
+        return int(match.group(1))
+    return padrao_segundos
+
 def resumir_com_gemini(titulo, abstract_original):
     """Etapa 2 e 3: Envia o resumo técnico em inglês para o Gemini traduzir e sintetizar."""
-    print(f"🧠 Inteligência Artificial analisando o artigo: {titulo[:40]}...")
-
     client = genai.Client(api_key=GEMINI_API_KEY)
 
     prompt = f"""
@@ -179,36 +172,72 @@ def resumir_com_gemini(titulo, abstract_original):
     Abstract: {abstract_original}
     """
 
-    try:
-        response = client.models.generate_content(
-            model='gemini-2.0-flash',
-            contents=prompt,
-        )
-        return response.text
-    except Exception as e:
-        print(f"❌ Erro ao chamar a API do Gemini: {e}")
-        return None
+    for tentativa in range(1, GEMINI_MAX_TENTATIVAS + 1):
+        print(f"🧠 Inteligência Artificial analisando o artigo (tentativa {tentativa}/{GEMINI_MAX_TENTATIVAS}): {titulo[:40]}...")
+        try:
+            response = client.models.generate_content(
+                model='gemini-2.0-flash',
+                contents=prompt,
+            )
+            return response.text
+        except Exception as e:
+            erro_texto = str(e)
+            is_429 = "429" in erro_texto or "RESOURCE_EXHAUSTED" in erro_texto
 
-def enviar_mensagem_telegram(texto_formatado, url_artigo):
-    """Etapa 4: Formata a mensagem final e faz o disparo para o seu Telegram."""
-    # CORREÇÃO: o domínio correto da API do Telegram é api.telegram.org (não .com)
+            if is_429 and tentativa < GEMINI_MAX_TENTATIVAS:
+                espera = _extrair_retry_delay(erro_texto) + 2
+                print(f"⏳ Cota do Gemini excedida (429). Aguardando {espera}s antes de tentar novamente...")
+                time.sleep(espera)
+                continue
+            elif is_429:
+                print(f"❌ Cota do Gemini excedida (429) após {GEMINI_MAX_TENTATIVAS} tentativas. Desistindo deste artigo.")
+                return None
+            else:
+                print(f"❌ Erro ao chamar a API do Gemini: {e}")
+                return None
+
+    return None
+
+def _enviar_para_telegram(texto_mensagem):
+    """Função genérica de baixo nível: apenas dispara um texto já formatado para o Telegram."""
     url_telegram = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    mensagem_final = f"{texto_formatado}\n\n<b>🔗 Artigo Original:</b> {url_artigo}"
 
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
-        "text": mensagem_final,
+        "text": texto_mensagem,
         "parse_mode": "HTML"
     }
 
     try:
         res = requests.post(url_telegram, json=payload, timeout=10)
         if res.status_code == 200:
-            print("✅ Notificação enviada com sucesso para o Telegram!")
+            return True
         else:
             print(f"❌ Falha ao enviar para o Telegram: {res.text}")
+            return False
     except Exception as e:
         print(f"❌ Erro de conexão com o Telegram: {e}")
+        return False
+
+def enviar_titulo_telegram(titulo, url_artigo):
+    """Envia uma notificação rápida apenas com o título e o link do artigo, antes do Gemini."""
+    mensagem = (
+        f"📄 <b>Novo artigo encontrado:</b>\n{titulo}\n\n"
+        f"<i>🧠 Gerando resumo com IA, aguarde...</i>\n"
+        f"<b>🔗 Link:</b> {url_artigo}"
+    )
+
+    if _enviar_para_telegram(mensagem):
+        print("✅ Título do artigo enviado ao Telegram (fallback antes do Gemini).")
+    else:
+        print("❌ Falha ao enviar o título do artigo ao Telegram.")
+
+def enviar_mensagem_telegram(texto_formatado, url_artigo):
+    """Etapa 4: Formata a mensagem final (resumo completo da IA) e faz o disparo para o Telegram."""
+    mensagem_final = f"{texto_formatado}\n\n<b>🔗 Artigo Original:</b> {url_artigo}"
+
+    if _enviar_para_telegram(mensagem_final):
+        print("✅ Resumo completo enviado com sucesso para o Telegram!")
 
 def executar_bot():
     artigos_vistos = carregar_artigos_vistos()
@@ -234,14 +263,19 @@ def executar_bot():
             print(f"⚠️ Artigo sem abstract disponível para análise: {titulo[:40]}")
             continue
 
+        enviar_titulo_telegram(titulo, url_original)
+        salvar_novo_artigo(id_artigo)
+
         resumo_ia = resumir_com_gemini(titulo, abstract)
 
         if resumo_ia:
             enviar_mensagem_telegram(resumo_ia, url_original)
-            salvar_novo_artigo(id_artigo)
             novos_artigos_processados += 1
+        else:
+            print(f"⚠️ Gemini falhou para o artigo '{titulo[:40]}...'. "
+                  f"O título já foi enviado ao Telegram como fallback.")
 
-            time.sleep(5) # Faz o código esperar 5 segundos antes do próximo artigo
+        time.sleep(5)
 
     print(f"\n🎉 Varredura concluída! {novos_artigos_processados} novos artigos enviados.")
 
